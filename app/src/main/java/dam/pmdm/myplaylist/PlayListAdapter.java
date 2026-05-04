@@ -1,5 +1,6 @@
 package dam.pmdm.myplaylist;
 
+import android.annotation.SuppressLint;
 import android.content.Context;
 import android.media.MediaPlayer;
 import android.os.Handler;
@@ -10,21 +11,18 @@ import android.view.ViewGroup;
 import android.widget.ImageView;
 import android.widget.SeekBar;
 import android.widget.TextView;
-
 import androidx.annotation.NonNull;
 import androidx.recyclerview.widget.RecyclerView;
-
 import java.util.List;
 
 public class PlayListAdapter extends RecyclerView.Adapter<PlayListAdapter.ViewHolder> {
 
-    private MediaPlayer reproductor;
-    private Context context;
     private final List<Musica> dataSet;
-
+    private Context context;
+    private MediaPlayer mediaPlayer;
     private int playingPosition = -1;
-    private final Handler mHandler = new Handler(Looper.getMainLooper());
-    private Runnable updateTask;
+    private final Handler handler = new Handler(Looper.getMainLooper());
+    private Runnable progressRunnable;
 
     public PlayListAdapter(@NonNull List<Musica> dataSet) {
         this.dataSet = dataSet;
@@ -39,45 +37,57 @@ public class PlayListAdapter extends RecyclerView.Adapter<PlayListAdapter.ViewHo
     }
 
     @Override
-    public void onBindViewHolder(@NonNull ViewHolder holder, int position) {
+    public void onBindViewHolder(@NonNull ViewHolder holder, @SuppressLint("RecyclerView") int position) {
         Musica musica = dataSet.get(position);
 
         holder.txtTitulo.setText(musica.getTitulo());
         holder.txtAutor.setText(musica.getAutor());
         holder.imgMusica.setImageResource(musica.getImage());
+
         holder.seekBar.setOnSeekBarChangeListener(null);
 
-        // Restaurar progreso y máximo
-        if (playingPosition == position && reproductor != null) {
-            holder.seekBar.setMax(reproductor.getDuration());
+        // Al restaurar el progreso, es seguro usar 'position' porque ocurre al instante
+        if (playingPosition == position && mediaPlayer != null) {
+            holder.seekBar.setMax(mediaPlayer.getDuration());
         } else {
-            holder.seekBar.setMax(1000000); // Valor genérico alto si no hay duración cargada
+            holder.seekBar.setMax(1000000);
         }
         holder.seekBar.setProgress(musica.getUltimoProgreso());
 
+        // --- CORRECCIÓN PARA LOS LISTENERS ---
+
         holder.btnPlay.setOnClickListener(v -> {
-            if (playingPosition != position) {
-                detenerYCancionAnterior();
-                iniciarNuevaCancion(holder, position);
-            } else if (reproductor != null && !reproductor.isPlaying()) {
-                reproductor.start();
-                iniciarHiloProgreso(holder.seekBar, position);
+            int currentPos = holder.getBindingAdapterPosition();
+            if (currentPos == RecyclerView.NO_POSITION) return;
+
+            if (currentPos != playingPosition) {
+                stopCurrent();
+                startNew(holder, currentPos);
+            } else if (mediaPlayer != null && !mediaPlayer.isPlaying()) {
+                mediaPlayer.start();
+                startUpdater(holder.seekBar, currentPos);
             }
         });
 
         holder.btnPause.setOnClickListener(v -> {
-            if (reproductor != null && playingPosition == position) {
-                reproductor.pause();
-                musica.setUltimoProgreso(reproductor.getCurrentPosition());
-                mHandler.removeCallbacks(updateTask);
+            int currentPos = holder.getBindingAdapterPosition();
+            if (currentPos == RecyclerView.NO_POSITION) return;
+
+            if (mediaPlayer != null && playingPosition == currentPos) {
+                mediaPlayer.pause();
+                stopUpdater();
+                dataSet.get(currentPos).setUltimoProgreso(mediaPlayer.getCurrentPosition());
             }
         });
 
         holder.btnStop.setOnClickListener(v -> {
-            if (playingPosition == position) {
-                pararReproduccionActual();
-                musica.setUltimoProgreso(0);
+            int currentPos = holder.getBindingAdapterPosition();
+            if (currentPos == RecyclerView.NO_POSITION) return;
+
+            if (playingPosition == currentPos) {
+                stopCurrent(); // Detenemos la música y el hilo
                 holder.seekBar.setProgress(0);
+                dataSet.get(currentPos).setUltimoProgreso(0);
             }
         });
 
@@ -85,9 +95,12 @@ public class PlayListAdapter extends RecyclerView.Adapter<PlayListAdapter.ViewHo
             @Override
             public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
                 if (fromUser) {
-                    musica.setUltimoProgreso(progress);
-                    if (reproductor != null && playingPosition == holder.getBindingAdapterPosition()) {
-                        reproductor.seekTo(progress);
+                    int currentPos = holder.getBindingAdapterPosition();
+                    if (currentPos == RecyclerView.NO_POSITION) return;
+
+                    dataSet.get(currentPos).setUltimoProgreso(progress);
+                    if (mediaPlayer != null && playingPosition == currentPos) {
+                        mediaPlayer.seekTo(progress);
                     }
                 }
             }
@@ -95,79 +108,65 @@ public class PlayListAdapter extends RecyclerView.Adapter<PlayListAdapter.ViewHo
             @Override public void onStopTrackingTouch(SeekBar seekBar) {}
         });
 
-        // Reanudar hilo si el ítem que se visualiza es el que suena
-        if (playingPosition == position && reproductor != null && reproductor.isPlaying()) {
-            iniciarHiloProgreso(holder.seekBar, position);
+        if (playingPosition == position && mediaPlayer != null && mediaPlayer.isPlaying()) {
+            startUpdater(holder.seekBar, position);
         }
     }
-
-    private void detenerYCancionAnterior() {
-        if (reproductor != null) {
+    private void stopCurrent() {
+        stopUpdater(); // Detenemos el hilo de inmediato
+        if (mediaPlayer != null) {
             if (playingPosition != -1) {
-                // Detenemos inmediatamente cualquier actualización del hilo
-                mHandler.removeCallbacks(updateTask);
+                int lastPos = mediaPlayer.getCurrentPosition();
+                dataSet.get(playingPosition).setUltimoProgreso(lastPos);
 
-                // Guardamos la posición exacta actual
-                int posicionFinal = reproductor.getCurrentPosition();
-                dataSet.get(playingPosition).setUltimoProgreso(posicionFinal);
-
-                // Notificamos el cambio para que la celda se redibuje y quede estática
-                int anterior = playingPosition;
-                playingPosition = -1; // Marcamos que ya no hay nada sonando
-                notifyItemChanged(anterior);
+                int oldPos = playingPosition;
+                playingPosition = -1;
+                notifyItemChanged(oldPos);
             }
-
-            reproductor.stop();
-            reproductor.release();
-            reproductor = null;
+            mediaPlayer.stop();
+            mediaPlayer.release();
+            mediaPlayer = null;
         }
     }
 
-    private void iniciarNuevaCancion(ViewHolder holder, int position) {
-        playingPosition = position;
-        Musica m = dataSet.get(position);
-        reproductor = MediaPlayer.create(context, m.getAudio());
-        reproductor.seekTo(m.getUltimoProgreso());
-        reproductor.start();
-        holder.seekBar.setMax(reproductor.getDuration());
-        iniciarHiloProgreso(holder.seekBar, position);
+    private void startNew(ViewHolder holder, int pos) {
+        playingPosition = pos;
+        Musica m = dataSet.get(pos);
+
+        mediaPlayer = MediaPlayer.create(context, m.getAudio());
+        mediaPlayer.seekTo(m.getUltimoProgreso());
+        mediaPlayer.start();
+
+        holder.seekBar.setMax(mediaPlayer.getDuration());
+        startUpdater(holder.seekBar, pos);
     }
 
-    private void pararReproduccionActual() {
-        if (reproductor != null) {
-            reproductor.stop();
-            reproductor.release();
-            reproductor = null;
-            playingPosition = -1;
-        }
-    }
-
-    private void iniciarHiloProgreso(SeekBar seekBar, int position) {
-        mHandler.removeCallbacks(updateTask);
-        updateTask = new Runnable() {
+    private void startUpdater(SeekBar seekBar, int position) {
+        stopUpdater();
+        progressRunnable = new Runnable() {
             @Override
             public void run() {
-                if (reproductor != null && playingPosition == position && reproductor.isPlaying()) {
-                    int currentPos = reproductor.getCurrentPosition();
-                    seekBar.setProgress(currentPos);
-                    dataSet.get(position).setUltimoProgreso(currentPos);
-                    mHandler.postDelayed(this, 1000);
+                // Verificamos que la posición no haya cambiado mientras el hilo esperaba
+                if (mediaPlayer != null && mediaPlayer.isPlaying() && playingPosition == position) {
+                    int current = mediaPlayer.getCurrentPosition();
+                    seekBar.setProgress(current);
+                    // Actualizamos el modelo de datos para que el giro de pantalla sea preciso
+                    dataSet.get(position).setUltimoProgreso(current);
+                    handler.postDelayed(this, 1000);
                 }
             }
         };
-        mHandler.post(updateTask);
+        handler.post(progressRunnable);
+    }
+
+    private void stopUpdater() {
+        if (progressRunnable != null) {
+            handler.removeCallbacks(progressRunnable);
+        }
     }
 
     public void release() {
-        if (updateTask != null) {
-            mHandler.removeCallbacks(updateTask);
-        }
-        if (reproductor != null) {
-            if (reproductor.isPlaying()) reproductor.stop();
-            reproductor.release();
-            reproductor = null;
-        }
-        playingPosition = -1;
+        stopCurrent();
     }
 
     @Override
@@ -177,6 +176,7 @@ public class PlayListAdapter extends RecyclerView.Adapter<PlayListAdapter.ViewHo
         ImageView imgMusica, btnPlay, btnPause, btnStop;
         TextView txtTitulo, txtAutor;
         SeekBar seekBar;
+
         public ViewHolder(@NonNull View itemView) {
             super(itemView);
             imgMusica = itemView.findViewById(R.id.imgMusica);
